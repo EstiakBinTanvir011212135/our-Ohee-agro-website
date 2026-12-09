@@ -1,0 +1,131 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --oa-forest: #143D29;
+    --oa-forest-dark: #0D261A;
+    --oa-gold: #B4924A;
+    --oa-bg: #FAFAFA;
+    --oa-charcoal: #111827;
+    --oa-slate: #4B5563;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    background-color: #FAFAFA;
+    color: #111827;
+  }
+
+  body {
+    background-color: #FAFAFA;
+    color: #111827;
+    font-family: 'Hind Siliguri', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html[lang="en"] body {
+    font-family: 'Plus Jakarta Sans', 'Hind Siliguri', system-ui, -apple-system, sans-serif;
+  }
+}
+
+.font-display-en {
+  font-family: 'Plus Jakarta Sans', 'Hind Siliguri', sans-serif;
+}
+
+.font-bangla {
+  font-family: 'Hind Siliguri', 'Plus Jakarta Sans', sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+@keyframes marquee {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.animate-marquee {
+  display: flex;
+  width: max-content;
+  animation: marquee 35s linear infinite;
+}
+
+.animate-marquee:hover {
+  animation-play-state: paused;
+}
+
+@keyframes heroSlowZoom {
+  0% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.animate-hero-zoom {
+  animation: heroSlowZoom 14s ease-in-out infinite;
+}
+
+@keyframes voiceEqualizer {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+    opacity: 0.6;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.animate-voice-bar-1 {
+  animation: voiceEqualizer 0.85s ease-in-out infinite;
+}
+
+.animate-voice-bar-2 {
+  animation: voiceEqualizer 0.85s ease-in-out 0.18s infinite;
+}
+
+.animate-voice-bar-3 {
+  animation: voiceEqualizer 0.85s ease-in-out 0.34s infinite;
+}
+
+.animate-voice-bar-4 {
+  animation: voiceEqualizer 0.85s ease-in-out 0.5s infinite;
+}
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+
+  [data-printable-qr-tag="true"],
+  [data-printable-qr-tag="true"] * {
+    visibility: visible !important;
+  }
+
+  [data-printable-qr-tag="true"] {
+    position: fixed !important;
+    top: 0.4in !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+    width: 3.5in !important;
+    height: 5in !important;
+    box-shadow: none !important;
+    page-break-inside: avoid !important;
+  }
+}

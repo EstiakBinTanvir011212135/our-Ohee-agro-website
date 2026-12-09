@@ -1,0 +1,6 @@
+{
+  "name": "Ohee Agro",
+  "description": "Ohee Agro — Modern organic livestock farm in Bangladesh offering steroid-free Qurbani cattle, goats, Dumba, buffaloes, camels, and Meherpur Garol.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
