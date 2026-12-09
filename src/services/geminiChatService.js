@@ -1,17 +1,56 @@
+import { GoogleGenAI } from '@google/genai';
 import { retrieveRelevantContext } from '../utils/oheeAgroRAG';
 
 /**
  * Free-tier Gemini model configuration for Ohee Agro AI Assistant.
  * Primary requests target `gemini-3.8-flash`, automatically falling back
- * to `gemini-3.5-flash-lite` on rate limits or transient server errors.
+ * to `gemini-3.5-flash-lite` on rate limits or transient errors.
  */
 export const GEMINI_CHAT_MODELS = {
   primary: 'gemini-3.8-flash',
   fallback: 'gemini-3.5-flash-lite',
 };
 
-const DEFAULT_CHAT_ENDPOINT = '/api/gemini/chat';
 const MAX_INLINE_CARDS = 3;
+
+/**
+ * Safely resolve a Gemini API key across Vite client builds, Node/env contexts,
+ * and optional runtime window injection without throwing in static hosting.
+ *
+ * @param {string} [overrideKey]
+ * @returns {string}
+ */
+export function resolveGeminiApiKey(overrideKey = '') {
+  if (overrideKey && String(overrideKey).trim()) {
+    return String(overrideKey).trim();
+  }
+
+  let viteKey = '';
+  try {
+    viteKey =
+      (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GEMINI_API_KEY) || '';
+  } catch {
+    viteKey = '';
+  }
+
+  let processKey = '';
+  try {
+    processKey =
+      (typeof process !== 'undefined' && process.env?.GEMINI_API_KEY) || '';
+  } catch {
+    processKey = '';
+  }
+
+  let windowKey = '';
+  try {
+    windowKey =
+      (typeof window !== 'undefined' && /** @type {any} */ (window).__GEMINI_API_KEY__) || '';
+  } catch {
+    windowKey = '';
+  }
+
+  return String(viteKey || processKey || windowKey || '').trim();
+}
 
 /**
  * Detect whether the user wrote in Bangla script, Banglish (Romanized Bengali), or English.
@@ -43,7 +82,7 @@ export function detectChatLanguage(userMessage = '', uiLanguage = 'bn') {
 }
 
 /**
- * Format BDT price cleanly for grounded local fallback responses.
+ * Format BDT price cleanly for grounded local RAG responses.
  * @param {number} amount
  * @param {'bn' | 'banglish' | 'en'} lang
  */
@@ -132,8 +171,9 @@ export function buildGroundedUserPrompt(userMessage, ragContext) {
 }
 
 /**
- * Graceful local RAG response builder used ONLY when GEMINI_API_KEY is missing in an
- * external/static environment. Never fabricates prices, weights, or contacts.
+ * Intelligent Local RAG Response Builder used automatically whenever no API key
+ * is configured on static hosting OR if the Gemini network request throws/fails,
+ * ensuring customers never see raw HTTP 405/network errors.
  *
  * @param {string} userMessage
  * @param {ReturnType<typeof retrieveRelevantContext>} ragContext
@@ -141,17 +181,37 @@ export function buildGroundedUserPrompt(userMessage, ragContext) {
  * @returns {string}
  */
 export function buildLocalRagFallbackReply(userMessage, ragContext, preferredLanguage = 'bn') {
+  const lower = String(userMessage || '').toLowerCase();
   const animals = (ragContext?.matchedAnimals || []).slice(0, MAX_INLINE_CARDS);
   const contacts = ragContext?.farmFacts?.contacts || {};
   const phone = contacts.displayPhone || '+880 1727-507778';
   const email = contacts.email || 'binohee0@gmail.com';
   const strictMatchCount = ragContext?.queryAnalysis?.strictMatchCount || 0;
 
+  const isQurbaniQuestion =
+    /মাংস|ভাগ|নিয়ম|শরিক|হিসাব|ক্যালকুলেটর|share|meat|rule|sunnah|distribution/i.test(lower);
+  const isVideoBookingQuestion =
+    /ভিডিও|কল|বুকিং|ভিজিট|ঠিকানা|video|call|book|visit|location|delivery|ডেলিভারি/i.test(lower);
+
+  const localizeStatus = (status) => {
+    if (preferredLanguage === 'en') return status;
+    if (status === 'Available') return 'প্রস্তুত';
+    if (status === 'Booked') return 'বুকড';
+    if (status === 'Sold') return 'বিক্রিত';
+    return status;
+  };
+
   if (preferredLanguage === 'en') {
+    const extraGuidance = isQurbaniQuestion
+      ? 'Qurbani Share & Meat Rule: Cattle, buffalo, and camels allow up to 7 shares (goats, Dumba, and Garol sheep are 1 share each). Dressed meat typically yields ~55–60% of live weight and is traditionally divided into 3 equal portions (household, relatives/neighbors, and the needy). Use our website Meat Calculator for exact figures.'
+      : isVideoBookingQuestion
+      ? `Farm Location & Booking: Visit Ohee Agro Farm at Tarakandi, Jamalpur or request a live video call + digital scale check on WhatsApp (${phone}). Direct farm-to-home delivery is available before Eid.`
+      : '';
+
     const header =
       strictMatchCount > 0
         ? 'Here are the matching livestock records directly from Ohee Agro’s live farm inventory:'
-        : `We could not find an exact match for every filter in "${userMessage}", so here are our closest available options from Tarakandi, Jamalpur:`;
+        : `Here are our closest available options from Ohee Agro Farm (Tarakandi, Jamalpur) for "${userMessage}":`;
 
     const lines = animals.map((a) => {
       const weightText =
@@ -162,62 +222,57 @@ export function buildLocalRagFallbackReply(userMessage, ragContext, preferredLan
     });
 
     return [
-      header,
+      extraGuidance,
+      extraGuidance ? '' : null,
+      animals.length > 0 ? header : null,
+      ...(lines.length > 0 ? ['', ...lines] : []),
       '',
-      ...lines,
-      '',
-      `For live video inspection, digital scale verification, or instant booking, contact Ohee Agro on WhatsApp/Phone at ${phone} or email ${email}.`,
-    ].join('\n');
+      `For live video inspection, digital scale verification, or instant booking, message us directly on WhatsApp/Phone at ${phone} or email ${email}.`,
+    ]
+      .filter((line) => line !== null)
+      .join('\n')
+      .trim();
   }
 
-  const header =
+  const extraGuidanceBn = isQurbaniQuestion
+    ? 'কোরবানির মাংস ও ভাগের নিয়ম: গরু, মহিষ ও উটে সর্বোচ্চ ৭ ভাগ করা যায়; ছাগল, দুম্বা ও গাড়ল একক কোরবানি (১ ভাগ)। সাধারণত লাইভ ওজনের প্রায় ৫৫–৬০% মাংস পাওয়া যায় এবং সুন্নাহ অনুযায়ী ৩ ভাগে (নিজ পরিবার, আত্মীয়-স্বজন ও দরিদ্রদের মাঝে) বণ্টন করা হয়। সঠিক হিসাবের জন্য আমাদের ওয়েবসাইটের "মাংস ক্যালকুলেটর" ব্যবহার করুন।'
+    : isVideoBookingQuestion
+    ? `লাইভ ভিডিও কল ও বুকিং: তারাকান্দি, জামালপুরে আমাদের খামার সরাসরি পরিদর্শন করতে পারেন অথবা হোয়াটসঅ্যাপে (${phone}) লাইভ ভিডিও কল ও ডিজিটাল ওজন পরিমাপ দেখে পশু বুকিং দিতে পারেন।`
+    : '';
+
+  const headerBn =
     strictMatchCount > 0
       ? 'ওহি অ্যাগ্রোর লাইভ খামার তালিকা থেকে আপনার প্রশ্নের সাথে মিলে যাওয়া পশুর তথ্য নিচে দেওয়া হলো:'
-      : `"${userMessage}" অনুযায়ী হুবহু মিল পাওয়া যায়নি, তবে তারাকান্দি, জামালপুর খামারের সবচেয়ে কাছাকাছি পশুগুলো নিচে দেখানো হলো:`;
+      : `"${userMessage}" অনুযায়ী তারাকান্দি, জামালপুর খামারের সবচেয়ে উপযোগী পশুগুলো নিচে দেখানো হলো:`;
 
-  const lines = animals.map((a) => {
+  const linesBn = animals.map((a) => {
     const weightText =
       a.liveWeightKg === 'HIDDEN_FOR_CONTEST'
         ? 'ওজন অনুমান প্রতিযোগিতার জন্য গোপন রাখা হয়েছে'
-        : `${a.liveWeightKg} কেজি লাইভ ওজন`;
-    return `• ${a.tagId} — ${a.name.bn} (${a.breed.bn}, ${weightText}, ${formatFallbackPrice(a.priceBdt, 'bn')}, অবস্থা: ${a.status})`;
+        : `${Number(a.liveWeightKg).toLocaleString('bn-BD')} কেজি লাইভ ওজন`;
+    return `• ${a.tagId} — ${a.name.bn} (${a.breed.bn}, ${weightText}, ${formatFallbackPrice(a.priceBdt, 'bn')}, অবস্থা: ${localizeStatus(a.status)})`;
   });
 
   return [
-    header,
+    extraGuidanceBn,
+    extraGuidanceBn ? '' : null,
+    animals.length > 0 ? headerBn : null,
+    ...(linesBn.length > 0 ? ['', ...linesBn] : []),
     '',
-    ...lines,
-    '',
-    `লাইভ ভিডিও কল বা বুকিংয়ের জন্য সরাসরি হোয়াটসঅ্যাপ/ফোন করুন: ${phone} অথবা ইমেইল করুন: ${email}।`,
-  ].join('\n');
+    `সরাসরি বুকিং, লাইভ ভিডিও কল বা যেকোনো তথ্যের জন্য হোয়াটসঅ্যাপ/ফোন করুন: ${phone} অথবা ইমেইল করুন: ${email}।`,
+  ]
+    .filter((line) => line !== null)
+    .join('\n')
+    .trim();
 }
 
 /**
- * Safely read optional `import.meta.env.VITE_GEMINI_API_KEY` when the app is exported
- * outside Google AI Studio as a standalone Vite bundle.
- * Never embeds or exposes server secrets in Google AI Studio mode.
+ * Format conversation history turns for `@google/genai` `ai.models.generateContent`.
  *
- * @returns {string}
+ * @param {Array<{ role?: string, text?: string, content?: string }>} history
+ * @param {string} currentPrompt
  */
-function readOptionalExternalViteKey() {
-  try {
-    return String(import.meta?.env?.VITE_GEMINI_API_KEY || '').trim();
-  } catch {
-    return '';
-  }
-}
-
-/**
- * Fallback direct Gemini REST call ONLY when exported externally with an explicit
- * `VITE_GEMINI_API_KEY` and no `/api/gemini/chat` backend route available.
- */
-async function callExternalViteGeminiRest({
-  apiKey,
-  systemInstruction,
-  prompt,
-  history,
-  fetchFn,
-}) {
+function buildGenAiContents(history, currentPrompt) {
   const safeTurns = Array.isArray(history)
     ? history
         .filter((turn) => turn && (turn.text || turn.content))
@@ -229,76 +284,17 @@ async function callExternalViteGeminiRest({
         .filter((turn) => turn.parts[0].text.length > 0)
     : [];
 
-  const contents = [
+  return [
     ...safeTurns,
-    { role: 'user', parts: [{ text: prompt }] },
+    { role: 'user', parts: [{ text: currentPrompt }] },
   ];
-
-  const modelsToTry = [GEMINI_CHAT_MODELS.primary, GEMINI_CHAT_MODELS.fallback];
-  let lastError = null;
-
-  for (let i = 0; i < modelsToTry.length; i += 1) {
-    const model = modelsToTry[i];
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-    const res = await fetchFn(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents,
-      }),
-    });
-
-    if (res.ok) {
-      const json = await res.json();
-      const text = json?.candidates?.[0]?.content?.parts
-        ?.map((p) => p?.text || '')
-        .join('')
-        .trim();
-      if (text) {
-        return {
-          ok: true,
-          reply: text,
-          modelUsed: model,
-          usedFallback: i > 0,
-          fallbackReason: i > 0 ? String(lastError || 'Rate limit or temporary failure') : null,
-        };
-      }
-    }
-
-    const errText = await res.text().catch(() => '');
-    lastError = `HTTP ${res.status}: ${errText}`;
-    const isRetryable = res.status === 429 || res.status >= 500 || res.status === 408;
-    if (!isRetryable) {
-      return {
-        ok: false,
-        status: res.status,
-        errorCode: res.status === 400 || res.status === 403 ? 'AUTH_ERROR' : 'UPSTREAM_ERROR',
-        message: 'Gemini API request failed. Please verify your API key.',
-      };
-    }
-  }
-
-  return {
-    ok: false,
-    status: 502,
-    errorCode: 'UPSTREAM_ERROR',
-    message: String(lastError || 'Gemini models failed'),
-  };
 }
 
 /**
- * Send a chat turn to Ohee Agro's grounded Gemini AI concierge.
- *
- * 1. Retrieves live grounded context via `retrieveRelevantContext(message, storeData)`.
- * 2. Sends the grounded prompt + conversation history to `/api/gemini/chat`
- *    (which uses server-side `@google/genai` with `process.env.GEMINI_API_KEY` automatically in AI Studio,
- *    trying `gemini-3.8-flash` first and auto-falling back to `gemini-3.5-flash-lite`).
- * 3. Returns `{ reply, matchedAnimals, ragContext, modelUsed, usedFallback, language, error }`
- *    where `matchedAnimals` holds up to 3 relevant livestock items for interactive UI booking cards.
+ * Send a chat turn to Ohee Agro's grounded Gemini AI concierge directly via `@google/genai`.
+ * Never relies on relative `/api/*` routes (eliminating HTTP 405 on static hosting), tries
+ * `gemini-3.8-flash` first with automatic fallback to `gemini-3.5-flash-lite`, and falls back
+ * gracefully to verified local RAG answers whenever no API key or network connectivity exists.
  *
  * @param {{
  *   message: string,
@@ -313,9 +309,9 @@ async function callExternalViteGeminiRest({
  *   },
  *   language?: 'bn' | 'en',
  *   voiceMode?: boolean,
- *   endpoint?: string,
- *   fetchImpl?: typeof fetch,
+ *   apiKey?: string,
  *   externalViteKey?: string,
+ *   aiClientFactory?: (apiKey: string) => any,
  * }} params
  */
 export async function sendOheeAgroChatMessage({
@@ -324,9 +320,9 @@ export async function sendOheeAgroChatMessage({
   storeData = {},
   language = 'bn',
   voiceMode = false,
-  endpoint = DEFAULT_CHAT_ENDPOINT,
-  fetchImpl,
+  apiKey,
   externalViteKey,
+  aiClientFactory,
 }) {
   const userMessage = String(message || '').trim();
   const preferredLanguage = detectChatLanguage(userMessage, language);
@@ -356,108 +352,65 @@ export async function sendOheeAgroChatMessage({
     Boolean(voiceMode)
   );
   const groundedPrompt = buildGroundedUserPrompt(userMessage, ragContext);
-  const fetchFn = fetchImpl || (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
 
-  // 2. Call Google AI Studio server-side Gemini proxy route (/api/gemini/chat)
-  if (fetchFn) {
+  const resolvedApiKey =
+    apiKey !== undefined
+      ? String(apiKey || '').trim()
+      : resolveGeminiApiKey(externalViteKey ?? '');
+
+  // 2. Direct @google/genai SDK call with primary -> fallback model chain
+  if (resolvedApiKey) {
     try {
-      const response = await fetchFn(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          prompt: groundedPrompt,
-          systemInstruction,
-          history,
-          primaryModel: GEMINI_CHAT_MODELS.primary,
-          fallbackModel: GEMINI_CHAT_MODELS.fallback,
-        }),
-      });
+      const ai = aiClientFactory
+        ? aiClientFactory(resolvedApiKey)
+        : new GoogleGenAI({ apiKey: resolvedApiKey });
+      const contents = buildGenAiContents(history, groundedPrompt);
+      const modelsToTry = [GEMINI_CHAT_MODELS.primary, GEMINI_CHAT_MODELS.fallback];
+      let lastReason = null;
 
-      const payload = await response.json().catch(() => null);
+      for (let i = 0; i < modelsToTry.length; i += 1) {
+        const model = modelsToTry[i];
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents,
+            config: {
+              systemInstruction,
+            },
+          });
 
-      if (response.ok && payload?.ok && payload?.reply) {
-        return {
-          reply: payload.reply,
-          matchedAnimals,
-          ragContext,
-          modelUsed: payload.modelUsed || GEMINI_CHAT_MODELS.primary,
-          usedFallback: Boolean(payload.usedFallback),
-          fallbackReason: payload.fallbackReason || null,
-          language: preferredLanguage,
-          error: null,
-        };
-      }
-
-      // If key is missing in external env, check optional external VITE_GEMINI_API_KEY before local RAG fallback
-      const isMissingKey = Boolean(payload?.missingApiKey) || response.status === 404;
-      if (!isMissingKey) {
-        return {
-          reply:
-            preferredLanguage === 'en'
-              ? `Unable to reach the AI assistant right now (${payload?.message || `HTTP ${response.status}`}). For instant help, message us on WhatsApp at +880 1727-507778.`
-              : `এই মুহূর্তে এআই অ্যাসিস্ট্যান্ট থেকে উত্তর পাওয়া যায়নি (${payload?.message || `HTTP ${response.status}`})। দ্রুত সহায়তার জন্য হোয়াটসঅ্যাপ করুন: +৮৮০ ১৭২৭-৫০৭৭৭৮।`,
-          matchedAnimals,
-          ragContext,
-          modelUsed: 'error',
-          usedFallback: false,
-          language: preferredLanguage,
-          error: payload?.message || `HTTP ${response.status}`,
-        };
+          const text = String(response?.text || '').trim();
+          if (text) {
+            return {
+              reply: text,
+              matchedAnimals,
+              ragContext,
+              modelUsed: model,
+              usedFallback: i > 0,
+              fallbackReason: i > 0 ? String(lastReason || 'Primary model fallback') : null,
+              language: preferredLanguage,
+              error: null,
+            };
+          }
+          lastReason = `Empty response from ${model}`;
+        } catch (err) {
+          lastReason = err?.message || String(err || 'Gemini SDK error');
+        }
       }
     } catch {
-      // Static export / network without local API proxy -> proceed to optional external VITE key or RAG fallback
+      // Any SDK initialization or network error gracefully drops to verified local RAG below
     }
   }
 
-  // 3. Optional external Vite export key support (if explicitly provided outside AI Studio)
-  const viteApiKey = String(externalViteKey ?? readOptionalExternalViteKey()).trim();
-  if (viteApiKey && fetchFn) {
-    const extResult = await callExternalViteGeminiRest({
-      apiKey: viteApiKey,
-      systemInstruction,
-      prompt: groundedPrompt,
-      history,
-      fetchFn,
-    });
-
-    if (extResult.ok) {
-      return {
-        reply: extResult.reply,
-        matchedAnimals,
-        ragContext,
-        modelUsed: extResult.modelUsed,
-        usedFallback: extResult.usedFallback,
-        fallbackReason: extResult.fallbackReason,
-        language: preferredLanguage,
-        error: null,
-      };
-    }
-
-    return {
-      reply:
-        preferredLanguage === 'en'
-          ? `Unable to verify the Gemini API key (${extResult.message}). Contact Ohee Agro directly at +880 1727-507778.`
-          : `জেমিনি এপিআই কী যাচাই করা যায়নি (${extResult.message})। সরাসরি যোগাযোগ করুন: +৮৮০ ১৭২৭-৫০৭৭৭৮।`,
-      matchedAnimals,
-      ragContext,
-      modelUsed: 'error',
-      usedFallback: false,
-      language: preferredLanguage,
-      error: extResult.message,
-    };
-  }
-
-  // 4. Graceful local RAG fallback ONLY when no API key is configured in an external environment
+  // 3. Intelligent Local RAG Fallback (never surfaces raw HTTP 405 or technical errors to customers)
   return {
     reply: buildLocalRagFallbackReply(userMessage, ragContext, preferredLanguage),
     matchedAnimals,
     ragContext,
     modelUsed: 'local-rag-fallback',
     usedFallback: true,
-    fallbackReason: 'missing-api-key',
-    missingApiKey: true,
+    fallbackReason: resolvedApiKey ? 'gemini-unavailable' : 'missing-api-key',
+    missingApiKey: !resolvedApiKey,
     language: preferredLanguage,
     error: null,
   };

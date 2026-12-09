@@ -4,6 +4,7 @@ import {
   GEMINI_CHAT_MODELS,
   buildOheeAgroSystemInstruction,
   detectChatLanguage,
+  resolveGeminiApiKey,
   sendOheeAgroChatMessage,
 } from './geminiChatService';
 import { retrieveRelevantContext } from '../utils/oheeAgroRAG';
@@ -33,80 +34,103 @@ test('buildOheeAgroSystemInstruction enforces contacts, grounding, and contest s
   assert.ok(voiceInstruction.includes('VOICE CONVERSATION MODE ACTIVE'));
 });
 
-test('sendOheeAgroChatMessage sends grounded context to /api/gemini/chat and caps matchedAnimals at 3', async () => {
-  let capturedBody: Record<string, unknown> = {};
-  const mockFetch = async (_url: string, init?: RequestInit) => {
-    capturedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-    return new Response(
-      JSON.stringify({
-        ok: true,
-        reply: 'আমাদের #OA-101 সাহিওয়াল গরুটির দাম ৳২,৬৫,০০০।',
-        modelUsed: 'gemini-3.8-flash',
-        usedFallback: false,
-      }),
-      { status: 200, headers: { 'Content-Type': 'application/json' } }
-    );
-  };
+test('resolveGeminiApiKey prioritizes explicit override safely without throwing', () => {
+  assert.equal(resolveGeminiApiKey('  test-key-123  '), 'test-key-123');
+});
+
+test('sendOheeAgroChatMessage calls primary gemini-3.8-flash via @google/genai directly and caps matchedAnimals at 3', async () => {
+  const calls: Array<{ model: string; contents: unknown; config: unknown }> = [];
+  const fakeAiFactory = () => ({
+    models: {
+      generateContent: async (params: { model: string; contents: unknown; config: unknown }) => {
+        calls.push(params);
+        return {
+          text: 'আমাদের #OA-101 সাহিওয়াল গরুটির দাম ৳২,৬৫,০০০।',
+        };
+      },
+    },
+  });
 
   const result = await sendOheeAgroChatMessage({
     message: 'আমার একটি সুস্থ গরু চাই',
     language: 'bn',
-    fetchImpl: mockFetch as typeof fetch,
+    apiKey: 'fake-key-for-unit-test',
+    aiClientFactory: fakeAiFactory,
   });
 
   assert.equal(result.reply, 'আমাদের #OA-101 সাহিওয়াল গরুটির দাম ৳২,৬৫,০০০।');
   assert.equal(result.modelUsed, 'gemini-3.8-flash');
   assert.equal(result.usedFallback, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].model, 'gemini-3.8-flash');
   assert.ok(result.matchedAnimals.length >= 1 && result.matchedAnimals.length <= 3);
-  assert.equal(capturedBody.primaryModel, 'gemini-3.8-flash');
-  assert.equal(capturedBody.fallbackModel, 'gemini-3.5-flash-lite');
 });
 
-test('sendOheeAgroChatMessage uses graceful local RAG fallback only when API key is missing externally', async () => {
-  const missingKeyFetch = async () =>
-    new Response(
-      JSON.stringify({
-        ok: false,
-        errorCode: 'MISSING_API_KEY',
-        missingApiKey: true,
-        message: 'GEMINI_API_KEY missing',
-      }),
-      { status: 503, headers: { 'Content-Type': 'application/json' } }
-    );
+test('sendOheeAgroChatMessage automatically falls back to gemini-3.5-flash-lite if primary model fails', async () => {
+  const modelsAttempted: string[] = [];
+  const fakeAiFactory = () => ({
+    models: {
+      generateContent: async (params: { model: string }) => {
+        modelsAttempted.push(params.model);
+        if (params.model === 'gemini-3.8-flash') {
+          throw new Error('429 RESOURCE_EXHAUSTED');
+        }
+        return {
+          text: 'Our #OA-101 Shahi Bull is available at ৳2,65,000.',
+        };
+      },
+    },
+  });
 
+  const result = await sendOheeAgroChatMessage({
+    message: 'Tell me about #OA-101',
+    language: 'en',
+    apiKey: 'fake-key-for-unit-test',
+    aiClientFactory: fakeAiFactory,
+  });
+
+  assert.deepEqual(modelsAttempted, ['gemini-3.8-flash', 'gemini-3.5-flash-lite']);
+  assert.equal(result.modelUsed, 'gemini-3.5-flash-lite');
+  assert.equal(result.usedFallback, true);
+  assert.equal(result.reply, 'Our #OA-101 Shahi Bull is available at ৳2,65,000.');
+});
+
+test('sendOheeAgroChatMessage uses helpful local RAG fallback when apiKey is empty in static hosting', async () => {
   const result = await sendOheeAgroChatMessage({
     message: 'Tell me about #OA-L207',
     language: 'en',
-    fetchImpl: missingKeyFetch as typeof fetch,
-    externalViteKey: '',
+    apiKey: '',
   });
 
   assert.equal(result.modelUsed, 'local-rag-fallback');
   assert.equal(result.usedFallback, true);
+  assert.equal(result.missingApiKey, true);
   assert.equal(result.matchedAnimals[0].tagId, '#OA-L207');
   assert.ok(result.reply.includes('#OA-L207'));
   assert.ok(result.reply.includes('+880 1727-507778'));
+  assert.ok(!result.reply.includes('HTTP 405'));
   assert.ok(!result.reply.includes('115'));
 });
 
-test('sendOheeAgroChatMessage surfaces auth errors clearly instead of masking with fake model reply', async () => {
-  const authFailFetch = async () =>
-    new Response(
-      JSON.stringify({
-        ok: false,
-        errorCode: 'AUTH_ERROR',
-        message: 'Invalid API key',
-      }),
-      { status: 403, headers: { 'Content-Type': 'application/json' } }
-    );
-
-  const result = await sendOheeAgroChatMessage({
-    message: 'Hello',
-    language: 'en',
-    fetchImpl: authFailFetch as typeof fetch,
+test('sendOheeAgroChatMessage gracefully degrades to local RAG instead of surfacing raw HTTP 405/network errors', async () => {
+  const failingAiFactory = () => ({
+    models: {
+      generateContent: async () => {
+        throw new Error('405 Method Not Allowed');
+      },
+    },
   });
 
-  assert.equal(result.modelUsed, 'error');
-  assert.equal(result.error, 'Invalid API key');
+  const result = await sendOheeAgroChatMessage({
+    message: 'কোরবানির মাংস হিসাব ও নিয়ম',
+    language: 'bn',
+    apiKey: 'fake-key-for-unit-test',
+    aiClientFactory: failingAiFactory,
+  });
+
+  assert.equal(result.modelUsed, 'local-rag-fallback');
+  assert.equal(result.error, null);
+  assert.ok(!result.reply.includes('405'));
+  assert.ok(result.reply.includes('৭ ভাগ'));
   assert.ok(result.reply.includes('+880 1727-507778'));
 });
